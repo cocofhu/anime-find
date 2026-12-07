@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { describe } from 'node:test'
@@ -9,6 +9,7 @@ import {
   DEFAULT_SOURCES,
   DEFAULT_STREAM_RULES,
   loadOverlayForMigration,
+  migrateLegacyOverlay,
   overlayBackupPath,
   overlayPath,
   persistableSection,
@@ -180,5 +181,28 @@ describe('legacy overlay file helpers', { concurrency: false }, () => {
   test('sanitizeSources still matches existing parse tests', () => {
     assert.deepEqual(sanitizeSources(['mikan', 'garden', 'mikan']), ['mikan', 'garden'])
     assert.deepEqual(sanitizeSources(['nope']), DEFAULT_SOURCES)
+  })
+})
+
+describe('migrateLegacyOverlay on a host without this plugin section', { concurrency: false }, () => {
+  const prevHome = process.env.DSH_HOME
+
+  test('keeps the overlay and reports no-section', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'anime-find-migrate-'))
+    t.after(() => {
+      process.env.DSH_HOME = prevHome
+      rmSync(dir, { recursive: true, force: true })
+    })
+    process.env.DSH_HOME = dir
+    writeFileSync(overlayPath(), JSON.stringify({ sources: ['garden'] }))
+    const result = await migrateLegacyOverlay({
+      describe: () => [],
+      replace: async () => {
+        throw new Error('no volatile fields')
+      },
+    })
+    assert.equal(result, 'no-section')
+    assert.equal(existsSync(overlayPath()), true)
+    assert.equal(existsSync(overlayBackupPath()), false)
   })
 })
