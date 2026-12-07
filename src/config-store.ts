@@ -1,6 +1,6 @@
-import { existsSync, readFileSync, renameSync, unlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { isPrivateOrLocalHost, normalizeMediaHosts } from './streaming.js'
 import type { PluginConfig, SourceId, StreamRule } from './types.js'
 
@@ -96,11 +96,15 @@ export type SettingsMigrateTarget = {
   replace: (ns: string, section: object) => Promise<unknown>
 }
 
-export async function migrateLegacyOverlay(settings: SettingsMigrateTarget): Promise<'import' | 'skip' | 'absent'> {
+export async function migrateLegacyOverlay(settings: SettingsMigrateTarget): Promise<'import' | 'skip' | 'absent' | 'no-section'> {
   const loaded = loadOverlayForMigration()
   if (!loaded.exists) return 'absent'
-  const user = settings.describe?.().find((item) => String(item.ns) === ANIME_FIND_SETTINGS_NS)?.user
-  const decision = decideOverlayMigration(loaded.overlay, user)
+  const rows = typeof settings.describe === 'function' ? settings.describe() : []
+  const row = rows.find((item) => String(item.ns) === ANIME_FIND_SETTINGS_NS)
+  // A host without a section for this plugin must not consume the overlay: once dsh 0.2.x
+  // stops accepting non-volatile writes, that file is the plugin's own persistence store.
+  if (!row) return 'no-section'
+  const decision = decideOverlayMigration(loaded.overlay, row.user)
   if (decision === 'import' && loaded.overlay) {
     await settings.replace(ANIME_FIND_SETTINGS_NS, persistableSection(loaded.overlay))
   }
@@ -144,6 +148,15 @@ export function publicConfig(cfg: PluginConfig): Omit<PluginConfig, 'userAgent'>
         : undefined,
     })),
   }
+}
+
+/** Persist the plugin's own settings store. Used when the host's settings service refuses
+ * the write (dsh 0.2.x only accepts volatile fields) or is absent. */
+export function persistOverlay(patch: Partial<PluginConfig>): string {
+  const file = overlayPath()
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(file, JSON.stringify(patch, null, 2))
+  return file
 }
 
 export function readOverlay(): Partial<PluginConfig> {

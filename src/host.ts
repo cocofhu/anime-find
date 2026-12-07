@@ -11,6 +11,7 @@ import {
   assignConfig,
   DEFAULT_STREAM_RULES,
   migrateLegacyOverlay,
+  persistOverlay,
   publicConfig,
   readOverlay,
   sanitizePatch,
@@ -37,6 +38,15 @@ export const ANIME_FIND_SETTINGS_NS = SETTINGS_NS_NAME
 
 type SettingsWriter = SettingsMigrateTarget & {
   replace: (ns: string, section: object) => Promise<unknown>
+}
+
+type SettingsScope = {
+  get: () => unknown
+  watch: (listener: () => void) => void
+}
+
+type SettingsService = SettingsWriter & {
+  register?: (ns: string, schema: unknown, options: { base: unknown }) => SettingsScope
 }
 
 export interface Config extends PluginConfig {}
@@ -134,15 +144,21 @@ export function apply(ctx: Context, config: Config): void {
   })
 
   // Register through the optional settings service and keep its writer for API persistence.
+  // dsh 0.2.x removed register() and watch(): the settings form is generated from the
+  // exported Config and live values arrive as volatile updates. Hosts that still expose
+  // register() keep the old wiring; on newer ones the writer plus the overlay fallback in
+  // handleApi are the whole integration.
   ctx.inject(['settings'], (sctx) => {
-    const settings = (sctx as unknown as { settings: SettingsWriter & { register: (ns: string, schema: unknown, options: { base: unknown }) => { get: () => unknown; watch: (l: () => void) => void } }; effect?: (factory: () => () => void) => void }).settings
+    const settings = (sctx as unknown as { settings: SettingsService; effect?: (factory: () => () => void) => void }).settings
     const effect = (sctx as unknown as { effect?: (factory: () => () => void) => void }).effect
-    const scope = settings.register(ANIME_FIND_SETTINGS_NS, Config, { base: config })
-    current = () => scope.get()
-    applyResolvedSettings(cfg, current)
-    scope.watch(() => {
+    if (typeof settings.register === 'function') {
+      const scope = settings.register(ANIME_FIND_SETTINGS_NS, Config, { base: config })
+      current = () => scope.get()
       applyResolvedSettings(cfg, current)
-    })
+      scope.watch(() => {
+        applyResolvedSettings(cfg, current)
+      })
+    }
     settingsWriter = settings
     if (typeof effect === 'function') {
       effect(() => () => {
@@ -277,12 +293,19 @@ export async function handleApi(
     }
     if (method === 'config') {
       if (body.save) {
-        const settings = getSettings?.()
-        if (!settings?.replace) {
-          return sendJson(res, 503, { ok: false, error: 'settings 服务不可用，无法保存配置' })
-        }
         assignConfig(cfg, sanitizePatch(body))
-        await settings.replace(SETTINGS_NS_NAME, publicConfig(cfg))
+        const settings = getSettings?.()
+        let stored = false
+        if (settings?.replace) {
+          try {
+            await settings.replace(SETTINGS_NS_NAME, publicConfig(cfg))
+            stored = true
+          } catch {
+            // dsh 0.2.x only lets replace() write volatile fields; keep the value in the
+            // plugin's own overlay instead of failing the save.
+          }
+        }
+        if (!stored) persistOverlay(publicConfig(cfg))
       }
       return sendJson(res, 200, { ok: true, ...publicConfig(cfg), ...getVersionMetadata() })
     }

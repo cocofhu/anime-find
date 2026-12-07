@@ -183,7 +183,7 @@ describe('host settings persistence', { concurrency: false }, () => {
     assert.equal(existsSync(overlayPath()), false)
   })
 
-  test('config save fails without settings and does not create json or mutate cfg', async (t) => {
+  test('config save without settings falls back to the overlay', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'anime-find-host-'))
     t.after(() => {
       process.env.DSH_HOME = prevHome
@@ -197,10 +197,48 @@ describe('host settings persistence', { concurrency: false }, () => {
       save: true,
       sources: ['garden'],
     }), res, cfg, () => undefined)
-    assert.equal(res.statusCode, 503)
-    assert.match(res.body, /settings 服务不可用/)
-    assert.deepEqual(cfg.sources, ['mikan'])
-    assert.equal(existsSync(overlayPath()), false)
+    assert.equal(res.statusCode, 200)
+    assert.deepEqual(cfg.sources, ['garden'])
+    assert.equal(existsSync(overlayPath()), true)
+    const stored = JSON.parse(readFileSync(overlayPath(), 'utf8')) as { sources: string[] }
+    assert.deepEqual(stored.sources, ['garden'])
+  })
+
+  test('config save falls back to the overlay when settings.replace() rejects', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'anime-find-host-'))
+    t.after(() => {
+      process.env.DSH_HOME = prevHome
+      rmSync(dir, { recursive: true, force: true })
+    })
+    process.env.DSH_HOME = dir
+    const cfg = baseConfig()
+    const refusing = {
+      describe: () => [],
+      async replace() {
+        throw new Error('Plugin entry "anime-find" has no volatile fields')
+      },
+    } as unknown as SettingsMock['settings']
+    const res = mockRes()
+    await handleApi(mockReq({
+      method: 'config',
+      save: true,
+      maxResults: 7,
+    }), res, cfg, () => refusing)
+    assert.equal(res.statusCode, 200)
+    assert.equal(cfg.maxResults, 7)
+    assert.equal(existsSync(overlayPath()), true)
+    const stored = JSON.parse(readFileSync(overlayPath(), 'utf8')) as { maxResults: number }
+    assert.equal(stored.maxResults, 7)
+  })
+
+  test('apply tolerates a settings service without register()', () => {
+    const bare = {
+      describe: () => [],
+      replace: async () => undefined,
+    } as unknown as SettingsMock['settings']
+    const { ctx, tools } = createCtx(bare)
+    apply(ctx, baseConfig())
+    assert.ok(tools.length >= 1)
   })
 
   test('migrate imports overlay when user section is empty then renames to .bak', async (t) => {
@@ -287,14 +325,20 @@ describe('host settings persistence', { concurrency: false }, () => {
     assert.notDeepEqual(cfg.sources, again.sources)
   })
 
-  test('apply without settings still loads and does not write overlay json', () => {
+  test('apply without settings still loads and saves through the overlay', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'anime-find-host-'))
+    t.after(() => {
+      process.env.DSH_HOME = prevHome
+      rmSync(dir, { recursive: true, force: true })
+    })
+    process.env.DSH_HOME = dir
     const { ctx, tools } = createCtx()
     apply(ctx, baseConfig())
     assert.ok(tools.length >= 1)
     const cfg = baseConfig()
     const res = mockRes()
-    return handleApi(mockReq({ method: 'config', save: true, sources: ['garden'] }), res, cfg, () => undefined).then(() => {
-      assert.equal(res.statusCode, 503)
-    })
+    await handleApi(mockReq({ method: 'config', save: true, sources: ['garden'] }), res, cfg, () => undefined)
+    assert.equal(res.statusCode, 200)
+    assert.equal(existsSync(overlayPath()), true)
   })
 })
